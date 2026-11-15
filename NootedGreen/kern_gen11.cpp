@@ -1150,6 +1150,49 @@ static void patchPixelFormat(mach_vm_address_t address, size_t size, mach_vm_add
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
 }
 
+// performTransaction sets the flip's BT.709 flag from the plane surface's YCbCr matrix with an inlined
+// IOSurface::getYCbCrMatrix() that reads Big Sur's field (+0xb4); macOS 15's getter is two loads, byte [[+0x178]+0x6a]. The
+// 24 bytes are rewritten with the same outcomes (0: the IOSurfaceYCbCrMatrix property; 1: the flag; other: 0) and the same
+// branch targets. The displacements come from the live getter when it has that shape, else from macOS 15.6's layout only.
+static const uint8_t kYCbCrMatrixPre[] = {0x8b, 0x80, 0xb4, 0x00, 0x00, 0x00,
+                                   0x85, 0xc0, 0x74, 0x0e,
+                                   0x83, 0xf8, 0x01, 0x75, 0x5c,
+                                   0xc6, 0x85, 0xf1, 0xfe, 0xff, 0xff, 0x01,
+                                   0xeb, 0x53};
+static constexpr uint32_t kYCbCrMatrixFallbackPtr = 0x178, kYCbCrMatrixFallbackByte = 0x6a;
+
+static void patchYCbCrMatrix(mach_vm_address_t address, size_t size, mach_vm_address_t getter) {
+	uint32_t ptrDisp = kYCbCrMatrixFallbackPtr, byteDisp = kYCbCrMatrixFallbackByte;
+	if (getter != 0) {
+		static const uint8_t kHead[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x87};
+		const uint8_t *g = reinterpret_cast<const uint8_t *>(getter);
+		if (memcmp(g, kHead, sizeof(kHead)) != 0 || g[11] != 0x0f || g[12] != 0xb6 || g[13] != 0x40 || g[15] != 0x5d ||
+		    g[16] != 0xc3) return;
+		memcpy(&ptrDisp, g + 7, sizeof(ptrDisp));
+		byteDisp = g[14];
+	} else if (getKernelVersion() != KernelVersion::Sequoia || getKernelMinorVersion() != 6) {
+		return;
+	}
+	uint8_t post[sizeof(kYCbCrMatrixPre)] = {0x48, 0x8b, 0x80, 0, 0, 0, 0,
+	                                  0x0f, 0xb6, 0x40, static_cast<uint8_t>(byteDisp),
+	                                  0x3c, 0x01, 0x72, 0x09,
+	                                  0x0f, 0x94, 0x85, 0xf1, 0xfe, 0xff, 0xff,
+	                                  0xeb, 0x53};
+	memcpy(post + 3, &ptrDisp, sizeof(ptrDisp));
+	const uint8_t *img = reinterpret_cast<const uint8_t *>(address);
+	uint32_t n = 0, nPost = 0;
+	size_t at = 0;
+	for (size_t i = 0; i + sizeof(kYCbCrMatrixPre) <= size; i++) {
+		if (img[i] != 0x8b && img[i] != 0x48) continue;
+		if (memcmp(img + i, kYCbCrMatrixPre, sizeof(kYCbCrMatrixPre)) == 0) { if (n++ == 0) at = i; }
+		else if (memcmp(img + i, post, sizeof(post)) == 0) { if (nPost++ == 0) at = i; }
+	}
+	if (n + nPost != 1 || nPost == 1) return;
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) return;
+	memcpy(const_cast<uint8_t *>(img + at), post, sizeof(post));
+	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+}
+
 static constexpr uint32_t kValidatePixelFormatPatchAt = 2;
 static constexpr uint32_t kValidatePixelFormatDisp = 0x80;
 static const uint8_t kValidatePixelFormatPre[] = {0x8b, 0x80, 0xa4, 0x00, 0x00, 0x00,
@@ -3711,6 +3754,9 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 			const mach_vm_address_t pixelFormat = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface14getPixelFormatEv");
 			if (pixelFormat == 0) patcher.clearError();
 			patchPixelFormat(address, size, pixelFormat);
+			const mach_vm_address_t ycbcrMatrix = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface14getYCbCrMatrixEv");
+			if (ycbcrMatrix == 0) patcher.clearError();
+			patchYCbCrMatrix(address, size, ycbcrMatrix);
 		}
 		routeResolveInit(patcher, index, address, size);
 		routeContextReset(patcher, index, address, size);
