@@ -2048,21 +2048,20 @@ static uint32_t uptimeMs() {
 	return (uint32_t)(ns / 1000000ull);
 }
 
-static constexpr uint64_t kResolvePoolWindow = 0xff8;
+static constexpr uint64_t kResolvePoolWindow = 0xff8, kResolveWindow = 0x1000;
 static constexpr uint64_t kResolvePoolBufApple = 0x1000, kResolvePoolBufBlit3D = 0x10000;
 static void bumpResolveBufferSize(void *params) {
 	auto *sz = reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(params) + 0x20);
 	if (*sz == kResolvePoolBufApple) *sz = kResolvePoolBufBlit3D;
 }
-static void reserveResolveWindow(void *ctx) {
-	auto *pool = getMember<uint8_t *>(ctx, 0xe0);
+static void reservePool(uint8_t *pool, uint64_t window) {
 	if (pool == nullptr) return;
 	const uint64_t seg = *reinterpret_cast<volatile uint64_t *>(pool + 0x1848);
 	const uint64_t lim = *reinterpret_cast<volatile uint64_t *>(pool + 0x1850);
 	const uint64_t ptr = *reinterpret_cast<volatile uint64_t *>(pool + 0x1858);
 	if (ptr == 0 || lim == 0) return;
 	const uint64_t roomPre = lim > ptr ? lim - ptr : 0;
-	if (roomPre >= kResolvePoolWindow) return;
+	if (roomPre >= window) return;
 	const bool pending = ptr > seg;
 	auto *cb = Gen11::callback;
 	if (cb == nullptr || cb->oIOAF2_getBufferPtrNoInc == 0) return;
@@ -2075,7 +2074,34 @@ static void reserveResolveWindow(void *ctx) {
 		}
 	}
 	using GetBufferPtrNoInc = uint32_t *(*)(void *, uint32_t);
-	reinterpret_cast<GetBufferPtrNoInc>(cb->oIOAF2_getBufferPtrNoInc)(pool, static_cast<uint32_t>(kResolvePoolWindow / 4));
+	reinterpret_cast<GetBufferPtrNoInc>(cb->oIOAF2_getBufferPtrNoInc)(pool, static_cast<uint32_t>(window / 4));
+}
+static void reserveResolveWindow(void *ctx) {
+	reservePool(getMember<uint8_t *>(ctx, 0xe0), kResolvePoolWindow);
+}
+
+// A resolve writes its surface state, binding table and vertices at the end of a 4 KB window from the pool's pointer, but
+// leaves the pointer after its commands, where the channel ends the batch. The next resolves in the buffer then write over
+// that state before the GPU has read it. So each resolve gets a window of its own: past the previous resolve's window when
+// nothing was written to the pool since, and one that fits in the buffer (as the Kaby Lake build asks).
+static volatile uint64_t gResolveWindowStart[64];
+static void beginResolveWindow(uint8_t *pool) {
+	if (pool == nullptr) return;
+	auto &prev = gResolveWindowStart[((reinterpret_cast<uintptr_t>(pool) >> 4) ^ (reinterpret_cast<uintptr_t>(pool) >> 13)) & 63];
+	auto *seg = reinterpret_cast<volatile uint64_t *>(pool + 0x1848);
+	auto *ptr = reinterpret_cast<volatile uint64_t *>(pool + 0x1858);
+	const uint64_t lim = *reinterpret_cast<volatile uint64_t *>(pool + 0x1850);
+	const uint64_t start = prev;
+	if (start != 0 && *seg == *ptr && *ptr > start && *ptr < start + kResolveWindow && start + kResolveWindow <= lim)
+		*seg = *ptr = start + kResolveWindow;
+	reservePool(pool, kResolveWindow);
+	prev = *ptr;
+}
+
+static mach_vm_address_t gOrgResolveCcs = 0;
+static bool wrapResolveCcs(void *pool, void *buffer, void *params, bool flag, const void *rects) {
+	beginResolveWindow(static_cast<uint8_t *>(pool));
+	return FunctionCast(wrapResolveCcs, gOrgResolveCcs)(pool, buffer, params, flag, rects);
 }
 
 static void scanoutLate(thread_call_param_t, thread_call_param_t) {
@@ -2421,6 +2447,11 @@ void Gen11::routeResolveInit(KernelPatcher &patcher, size_t index, mach_vm_addre
 		{"__Z19resolve_init_ctx_g7P25IOAccelCommandBufferPool2P14IGMappedBufferyb", wrapResolveInit, gOrgResolveInit},
 	};
 	if (!RouteRequestPlus::routeAll(patcher, index, route, address, size)) patcher.clearError();
+	RouteRequestPlus ccs[] = {
+		{"__Z11resolve_ccsP25IOAccelCommandBufferPool2P14IGMappedBufferP22color_resolve_params_tbRK8IGVectorI11blit_rect_t25IGIOMallocAllocatorPolicyE",
+		 wrapResolveCcs, gOrgResolveCcs},
+	};
+	if (!RouteRequestPlus::routeAll(patcher, index, ccs, address, size)) patcher.clearError();
 }
 
 // After a restart, beginReset gives the hung RCS context the accelerator's safe image, so a resolve context loses the state its
