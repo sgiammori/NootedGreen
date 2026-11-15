@@ -1722,6 +1722,7 @@ static constexpr uint32_t TRANSCONF_ENABLE = 1u << 31, TRANSCONF_STATE_ENABLE = 
 static volatile uint32_t gDssClearDone     = 0;
 
 static bool vdscFlushInForce();
+static bool vdscKeepFirmwareStream();
 
 static void intel_dsc_disable() {
 	auto *cb = NGreen::callback;
@@ -1730,7 +1731,7 @@ static void intel_dsc_disable() {
 }
 
 static void clearDssOnce() {
-	if (vdscFlushInForce()) return;
+	if (vdscFlushInForce() || vdscKeepFirmwareStream()) return;
 	if (__sync_val_compare_and_swap(&gDssClearDone, 0u, 1u) != 0u) return;
 	if (NGreen::callback == nullptr) return;
 	intel_dsc_disable();
@@ -1917,6 +1918,23 @@ static void vdscEnable(const void *controller, void *path) {
 	intel_dsc_enable(gVdscLatchDw, controller);
 	gVdscFlushPath = path;
 	gVdscFlushed = 1;
+}
+
+// Apple's latest parameters want DSC and the engines are on under an enabled transcoder, yet the kext's own enable has not
+// run: the pipe carries the firmware's compressed stream (the panel's 240 Hz mode, when it is the saved one, which Apple's
+// mode compare keeps with partial modesets, so no enablePipe follows). Mark the engines as in force: the live clear then
+// leaves DSS_CTL1 / 2 alone, and the next disable clears them as after the kext's own enable.
+static bool vdscKeepFirmwareStream() {
+	auto *cb = NGreen::callback;
+	if (cb == nullptr || cb->getIsRealTGL() || gVdscRouted != 3u || gVdscLatchOn == 0u || gVdscLatchPath == nullptr || !cb->mmioMapped())
+		return false;
+	const uint32_t dss1 = cb->readReg32(ICL_PIPE_DSS_CTL1(PIPE_A)), dss2 = cb->readReg32(ICL_PIPE_DSS_CTL2(PIPE_A));
+	if ((cb->readReg32(_TRANSACONF) & TRANSCONF_ENABLE) == 0u || (dss2 & VDSC0_ENABLE) == 0u) return false;
+	gVdscFlushPath = gVdscLatchPath;
+	gVdscFlushed = 1;
+	SYSLOG("ngreen", "VDSC pipe A kept as the firmware left it: DSS_CTL1 0x%x DSS_CTL2 0x%x, PPS0 0x%x (Apple's parameters want DSC "
+	       "and no complete modeset has run)", dss1, dss2, cb->readReg32(ICL_DSC0_PPS(PIPE_A, 0)));
+	return true;
 }
 
 static void vdscDisable(void *path) {
