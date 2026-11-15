@@ -567,8 +567,11 @@ static const uint8_t kResolveEventsPre[] = {0x48, 0x8d, 0xbd, 0x98, 0xfe, 0xff, 
 static constexpr uint32_t kResolveEventsPatchAt = 8;
 static constexpr uint8_t kResolveEventsPost = 0x70;
 
+// ngreenccsev: 0 = Apple's bytes, 1 = the lists are kept, 2 (default) = and the resolve's stamp notifies (below).
+static volatile uint32_t gResolveEventsMode = 0;
+
 static void patchResolveEventLists(mach_vm_address_t address, size_t size) {
-	uint32_t enabled = 1;
+	uint32_t enabled = 2;
 	PE_parse_boot_argn("ngreenccsev", &enabled, sizeof(enabled));
 	uint8_t post[sizeof(kResolveEventsPre)];
 	memcpy(post, kResolveEventsPre, sizeof(post));
@@ -592,7 +595,23 @@ static void patchResolveEventLists(mach_vm_address_t address, size_t size) {
 	}
 	const_cast<uint8_t *>(img)[at + kResolveEventsPatchAt] = kResolveEventsPost;
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
-	SYSLOG("ngreen", "resolve events: patched at +0x%lx, the colour resolve keeps its wait and update lists", at + kResolveEventsPatchAt);
+	gResolveEventsMode = enabled;
+	SYSLOG("ngreen", "resolve events: patched at +0x%lx, mode %u (1 = the colour resolve keeps its wait and update lists, "
+	       "2 = and its stamp notifies)", at + kResolveEventsPatchAt, enabled);
+}
+
+// The colour resolve's pool descriptor is the zero-filled one IOAccelCommandBufferPool2::init gets from
+// newCommandDescriptor, so its stamp is written without Notify (IGAccelFIFOChannel::submitBuffer passes the
+// descriptor's byte 0x69 to writeStamp). With the resolve's stamp in the texture's events a client now waits for it,
+// and IOAccelEventMachine2::waitForStamp is woken by the engine's notify interrupt, the next submission or its 1 s
+// deadline: ask for the notify a user command buffer's stamp carries.
+static constexpr uint32_t kPoolOffDescriptor = 0x1860, kDescriptorOffNotify = 0x69;
+static void notifyOnResolveStamp(void *ctx) {
+	if (gResolveEventsMode < 2) return;
+	auto *pool = getMember<uint8_t *>(ctx, 0xe0);
+	if (pool == nullptr) return;
+	auto *desc = getMember<uint8_t *>(pool, kPoolOffDescriptor);
+	if (desc != nullptr) desc[kDescriptorOffNotify] = 1;
 }
 
 static constexpr uint32_t kAuxFlushAccelBits = 0x1380;
@@ -10621,8 +10640,10 @@ void * __attribute__((noinline)) Gen11::getColorResolveContext(void *that,bool p
 				   static_cast<unsigned>(param_1), ctx, ctxField);
 		}
 	}
-	if (ctx != nullptr)
+	if (ctx != nullptr) {
 		reserveResolveWindow(ctx);
+		notifyOnResolveStamp(ctx);
+	}
 	return ctx;
 }
 
