@@ -1977,6 +1977,9 @@ private:
 
 	static void wrapContextFree(void *that);
 	mach_vm_address_t oContextFree {};
+	mach_vm_address_t oNextContextId {};
+	static void *wrapEventTimeout(void *that, int index);
+	mach_vm_address_t oEventTimeout {};
 
 	static long wrapRenderExecute(uint32_t token, void *queue, void *resList, const void *cmd, void *desc, void *heaps,
 	                              void *accel, void *hwCtx, void *event);

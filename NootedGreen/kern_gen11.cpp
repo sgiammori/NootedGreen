@@ -680,6 +680,66 @@ static volatile uint32_t gCtxFreeRouted = 0;
 static inline void ctxFreeLock() { if (gCtxFreeLock != nullptr) IOSimpleLockLock(gCtxFreeLock); }
 static inline void ctxFreeUnlock() { if (gCtxFreeLock != nullptr) IOSimpleLockUnlock(gCtxFreeLock); }
 
+// Apple draws a context's id from an 11-bit counter (IGHardwareContext::smNextContextId, 0x7ff skipped) without asking whether a
+// live context still holds it, and the Gen12 CSB handlers tell contexts apart by that id: a hardware switch between two live
+// contexts of one id reads as a lite restore, and the context switched away from is not queued again. A client that makes contexts
+// at a high rate wraps the counter in seconds. Keep live ids apart: before Apple draws, step the counter past held ids. Creators
+// run in parallel and nothing here may wait on them, so a run of free ids is left rather than one.
+static constexpr uint32_t kCtxIdCount = 0x800, kCtxIdRun = 8;
+static volatile SInt32 *gCtxIdNext = nullptr;
+static volatile uint32_t gCtxIdMode = 0, gCtxIdMade = 0, gCtxIdSkips = 0, gCtxIdFull = 0, gCtxIdLive = 0, gCtxIdTwins = 0;
+static void *volatile gCtxIdOwner[kCtxIdCount];
+
+static inline bool ctxIdHeld(uint32_t id) {
+	id &= 0x7ffu;
+	return id != 0x7ffu && gCtxIdOwner[id] != nullptr;
+}
+static void ctxIdStepPastHeld() {
+	for (uint32_t attempt = 0; attempt < 8; attempt++) {
+		const uint32_t next = static_cast<uint32_t>(*gCtxIdNext);
+		uint32_t step = 0;
+		bool found = false;
+		// A run of free ids from the counter on; when the ids are too crowded for a run, the next single free one.
+		for (uint32_t run = kCtxIdRun; run != 0 && !found; run = run == 1u ? 0u : 1u) {
+			uint32_t freeLen = 0;
+			for (uint32_t d = 0; d < kCtxIdCount + run && !found; d++) {
+				freeLen = ctxIdHeld(next + d) ? 0u : freeLen + 1u;
+				if (freeLen == run) {
+					step = d + 1u - run;
+					found = true;
+				}
+			}
+		}
+		if (!found) {
+			__sync_fetch_and_add(&gCtxIdFull, 1u);
+			return;
+		}
+		if (step == 0) return;
+		if (OSCompareAndSwap(next, next + step, reinterpret_cast<volatile UInt32 *>(gCtxIdNext))) {
+			__sync_fetch_and_add(&gCtxIdSkips, 1u);
+			return;
+		}
+	}
+}
+static void ctxIdHold(void *ctx) {
+	const uint32_t id = getMember<uint32_t>(ctx, 0x7c) & 0x7ffu;
+	const uint32_t made = __sync_add_and_fetch(&gCtxIdMade, 1u);
+	if (__sync_bool_compare_and_swap(&gCtxIdOwner[id], static_cast<void *>(nullptr), ctx)) {
+		__sync_fetch_and_add(&gCtxIdLive, 1u);
+	} else {
+		const uint32_t twins = __sync_add_and_fetch(&gCtxIdTwins, 1u);
+		if (twins <= 8u) SYSLOG("ngreen", "ctxid: id 0x%x drawn while a live context holds it (%u so far)", id, twins);
+	}
+	if ((made & 0x3ffu) == 0)
+		SYSLOG("ngreen", "ctxid: %u contexts made, %u held ids stepped over, %u live, %u twins, %u draws with no free run", made,
+		       gCtxIdSkips, gCtxIdLive, gCtxIdTwins, gCtxIdFull);
+}
+static void ctxIdRelease(void *ctx) {
+	if (gCtxIdMode == 0 || ctx == nullptr) return;
+	const uint32_t id = getMember<uint32_t>(ctx, 0x7c) & 0x7ffu;
+	if (__sync_bool_compare_and_swap(&gCtxIdOwner[id], ctx, static_cast<void *>(nullptr))) __sync_fetch_and_sub(&gCtxIdLive, 1u);
+}
+
 static constexpr mach_vm_address_t kPmNotifyWrapperOff = 0x648fc;
 static const uint8_t kGtClockPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x49, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x89, 0xf2, 0x89, 0xfe};
 static volatile uint32_t gGtClockActive = 0;
@@ -3506,6 +3566,24 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 				gCtxFreeRouted = 1;
 			else
 				patcher.clearError();
+			// ngreenctxid: 1 (default) keeps live context ids apart, 2 only counts the twins Apple's draw makes, 0 leaves it alone.
+			uint32_t ctxIdMode = 1;
+			PE_parse_boot_argn("ngreenctxid", &ctxIdMode, sizeof(ctxIdMode));
+			SolveRequestPlus ctxIdSolve[] = {
+				{"__ZN17IGHardwareContext15smNextContextIdE", this->oNextContextId},
+			};
+			if (ctxIdMode != 0 && ctxIdMode <= 2 && gCtxFreeRouted != 0 &&
+			    SolveRequestPlus::solveAll(patcher, index, ctxIdSolve, address, size) && this->oNextContextId != 0) {
+				gCtxIdNext = reinterpret_cast<volatile SInt32 *>(this->oNextContextId);
+				gCtxIdMode = ctxIdMode;
+				SYSLOG("ngreen", "ctxid: mode %u (1 = live context ids kept apart, 2 = twins counted only)", ctxIdMode);
+			} else {
+				patcher.clearError();
+			}
+			RouteRequestPlus eventTimeoutRoute[] = {
+				{"__ZN19IGAccelEventMachine12eventTimeoutEi", wrapEventTimeout, this->oEventTimeout},
+			};
+			if (!RouteRequestPlus::routeAll(patcher, index, eventTimeoutRoute, address, size)) patcher.clearError();
 		}
 		routePxpResumeComplete(patcher, index, address, size);
 		routeVdencG12(patcher, index, address, size);
@@ -8645,7 +8723,31 @@ void Gen11::wrapContextFree(void *that)
 	if (cb != nullptr && that != nullptr && that == cb->lastRCSCtx) cb->lastRCSCtx = nullptr;
 	ctxFreeUnlock();
 	forgetResetResolveContext(that);
+	ctxIdRelease(that);
 	FunctionCast(wrapContextFree, callback->oContextFree)(that);
+}
+
+// IOAcceleratorFamily2 asks this for the channel to restart when a stamp is 5 s behind. NULL for a render or media index = no
+// context of that index is on its engine: a submission the driver no longer holds. Say where the engine's lists stand.
+void *Gen11::wrapEventTimeout(void *that, int index)
+{
+	void *channel = FunctionCast(wrapEventTimeout, callback->oEventTimeout)(that, index);
+	static volatile uint32_t rows = 0;
+	if (channel != nullptr || that == nullptr || index < 0 || index > 63) return channel;
+	auto *accel = getMember<uint8_t *>(that, 0x10);
+	if (accel == nullptr || (index >= getMember<int>(accel, 0x11a0) && index <= getMember<int>(accel, 0x11a4))) return channel;
+	auto *sched = getMember<uint8_t *>(accel, 0x1250);
+	const uint32_t engine = index < 24 ? 0u : index < 32 ? 1u : index < 36 ? 2u : index < 44 ? 3u : index < 52 ? 4u : index < 60 ? 5u : 6u;
+	if (sched == nullptr || engine > 5u || (getMember<uint64_t>(accel, 0x1300) >> engine & 1u) == 0) return channel;
+	auto *cs = getMember<uint8_t *>(sched, 0xca0 + 8u * engine);
+	if (cs == nullptr || __sync_add_and_fetch(&rows, 1u) > 6u) return channel;
+	SYSLOG("ngreen", "lost stamp: index %d engine %u, no channel; current list %u, held [%d %d | %d %d], may submit %u, paused %u, "
+	       "dispatching %u, csb read %u, progress %llu, waiting 0x%llx, busy 0x%x, idle bit %u, ctxid twins %u", index, engine,
+	       getMember<uint32_t>(cs, kCsOffCur) & 1u, csbElement(cs, 0, 0) != 0, csbElement(cs, 0, 1) != 0, csbElement(cs, 1, 0) != 0,
+	       csbElement(cs, 1, 1) != 0, getMember<uint8_t>(cs, kCsOffGate), getMember<uint8_t>(cs, 0x1c00), getMember<uint32_t>(cs, 0x1c38),
+	       getMember<uint32_t>(cs, kCsOffSwRead), getMember<uint64_t>(cs, 0x1c40), getMember<uint64_t>(cs, 0x3c0),
+	       getMember<uint32_t>(sched, 0xcd0), getMember<uint32_t>(accel, 0x1458) & 1u, gCtxIdTwins);
+	return channel;
 }
 
 // V164: Hook populateResetRegisterList to clear PERCTX_PREEMPT_CTRL before snapshot.
@@ -9401,8 +9503,11 @@ void *  Gen11::IGHardwareBlit3DContextoperatornew(unsigned long size)
 // RING_START and RING_CTL are read from live MMIO so they match what Apple's ring-setup wrote.
 uint64_t Gen11::IGHardwareContextinitWithOptions(void *that, void *task, const void *params, uint8_t arg)
 {
+	const uint32_t idMode = gCtxIdMode;
+	if (idMode == 1) ctxIdStepPastHeld();
 	uint64_t ret = FunctionCast(IGHardwareContextinitWithOptions,
 	                             callback->oIGHardwareContextinitWithOptions)(that, task, params, arg);
+	if (idMode != 0 && ret) ctxIdHold(that);
 	auto *cb = NGreen::callback;
 	if (cb->isRealTGL || !ret) return ret;
 
