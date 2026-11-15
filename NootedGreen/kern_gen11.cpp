@@ -691,6 +691,7 @@ static inline void ctxFreeUnlock() { if (gCtxFreeLock != nullptr) IOSimpleLockUn
 // run in parallel and nothing here may wait on them, so a run of free ids is left rather than one.
 static constexpr uint32_t kCtxIdCount = 0x800, kCtxIdRun = 8;
 static void waitKeepSummary();
+static volatile uint32_t gLrcaImageValid = 0, gLrcaSlotKnown = 0, gLrcaWindows = 0;
 static volatile SInt32 *gCtxIdNext = nullptr;
 static volatile uint32_t gCtxIdMode = 0, gCtxIdMade = 0, gCtxIdSkips = 0, gCtxIdFull = 0, gCtxIdLive = 0, gCtxIdTwins = 0;
 static void *volatile gCtxIdOwner[kCtxIdCount];
@@ -738,6 +739,8 @@ static void ctxIdHold(void *ctx) {
 	if ((made & 0x3ffu) == 0) {
 		SYSLOG("ngreen", "ctxid: %u contexts made, %u held ids stepped over, %u live, %u twins, %u draws with no free run", made,
 		       gCtxIdSkips, gCtxIdLive, gCtxIdTwins, gCtxIdFull);
+		SYSLOG("ngreen", "lrca: %u images valid through their CPU mapping, %u creations with the slot page known valid, %u aperture windows",
+		       gLrcaImageValid, gLrcaSlotKnown, gLrcaWindows);
 		waitKeepSummary();
 	}
 }
@@ -9558,6 +9561,19 @@ void *  Gen11::IGHardwareBlit3DContextoperatornew(unsigned long size)
 	return ret;
 }
 
+// DW1 of a context image's page 1 through the image buffer's own CPU mapping (ctx+0x98, IGSharedMappedBuffer): the first
+// MI_LOAD_REGISTER_IMM header, or 0x00ffffff where only the allocator's fill is there. No cache flush and no aperture window:
+// the two hooks below reach the page through GGTT entry 0, which parallel creators and the 50 ms re-enforcer share unlocked.
+static bool lrcaPage1Dw1(void *ctx, uint32_t &dw1) {
+	void *imageBuf = getMember<void *>(ctx, 0x98);
+	if (gSharedBufferVA == 0 || imageBuf == nullptr) return false;
+	using VA = uint8_t *(*)(void *);
+	const uint8_t *img = reinterpret_cast<VA>(gSharedBufferVA)(imageBuf);
+	if (img == nullptr) return false;
+	dw1 = *reinterpret_cast<const volatile uint32_t *>(img + 0x1004);
+	return true;
+}
+
 // V509: Hook IGHardwareContext::initWithOptions (base class) — CPU-side LRCA page1 repair.
 // Apple's initWithOptions calls restoreFromSafeImage() before copying g_cInitGfxRingContextRCS.
 // On RPL that call returns true (skips the memcpy), leaving MI_LRI headers at DW1/DW8 as
@@ -9582,6 +9598,14 @@ uint64_t Gen11::IGHardwareContextinitWithOptions(void *that, void *task, const v
 	if (engType == 0) applyPoshContextControl(cb, that);
 	if (engType == 0) applyContextWa(cb, that);
 	if (engType != 0) return ret;  // only repair RCS (case 0)
+
+	// A header that is there needs no repair, and reading it through the CPU mapping needs neither the flush nor the window.
+	uint32_t cpuDw1 = 0x00ffffffu;
+	if (lrcaPage1Dw1(that, cpuDw1) && cpuDw1 != 0x00ffffffu) {
+		__sync_fetch_and_add(&gLrcaImageValid, 1u);
+		return ret;
+	}
+	__sync_fetch_and_add(&gLrcaWindows, 1u);
 
 	// LRCA GPU VA is stored at this+0x89 (4-byte field, written by initWithOptions success path).
 	// Bits [31:12] = 4K-aligned GPU physical address of LRCA page0.  Page1 = page0 + 0x1000.
@@ -9717,6 +9741,14 @@ void *Gen11::IGHardwareContextwithOptions(void *task, const void *params, uint8_
 	uint32_t ctxHi  = cb->readReg32(GGTT_PTE_HI(ctxPage1Idx));
 	if (!(slotLo & 1) || !(ctxLo & 1)) return ctx;
 
+	// The slot page was valid at an earlier creation and its GGTT entry has not changed: nothing to copy, so no flush, no window.
+	static volatile uint32_t slotKnown = 0, slotKnownLo = 0, slotKnownHi = 0;
+	if (slotKnown != 0 && slotLo == slotKnownLo && slotHi == slotKnownHi) {
+		__sync_fetch_and_add(&gLrcaSlotKnown, 1u);
+		return ctx;
+	}
+	__sync_fetch_and_add(&gLrcaWindows, 1u);
+
 	asm volatile("wbinvd" ::: "memory");
 
 	volatile uint32_t *ap = cb->aperturePtr;
@@ -9729,6 +9761,13 @@ void *Gen11::IGHardwareContextwithOptions(void *task, const void *params, uint8_
 	cb->writeReg32(GGTT_PTE_HI(0), ctxHi);
 	cb->writeReg32(0x101008, 0x1);
 	for (int i = 0; i < 96; i++) buf[i] = ap[i];
+	{
+		// The pre-check's premise, once per window: the aperture and the CPU mapping show the same page.
+		uint32_t cpuDw1 = 0;
+		const bool ok = lrcaPage1Dw1(ctx, cpuDw1);
+		SYSLOG("ngreen", "lrca check: page 1 DW1 0x%08x through the aperture, 0x%08x through the image's CPU mapping: %s", buf[1], cpuDw1,
+		       !ok ? "NO CPU mapping" : buf[1] == cpuDw1 ? "the same page" : "DIFFERENT");
+	}
 
 	static uint32_t pageDumpRows = 0;
 	const bool pageDumpLog = ++pageDumpRows <= 4;
@@ -9759,6 +9798,12 @@ void *Gen11::IGHardwareContextwithOptions(void *task, const void *params, uint8_
 		}
 	} else if (v508Count <= 4) {
 		SYSLOG("ngreen", "V509: slot DW1=%08x already valid — no repair", (uint32_t)ap[1]);
+	}
+	// Valid now, as found or as copied: later creations skip the flush and the window while the slot's GGTT entry stays.
+	if ((ap[1] & 0x1F801000) == 0x11001000) {
+		slotKnownLo = slotLo;
+		slotKnownHi = slotHi;
+		slotKnown = 1;
 	}
 
 	cb->writeReg32(GGTT_PTE_LO(0), saveLo);
