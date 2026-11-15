@@ -4,6 +4,7 @@
 #include "i915_lrc_reg.hpp"
 #include "drm_dp.hpp"
 #include "intel_gpu_commands.hpp"
+#include "vdenc_g12.hpp"
 #include "AppleIntelParams.hpp"
 #include <Headers/kern_api.hpp>
 #include "kern_genx.hpp"
@@ -1057,6 +1058,10 @@ static mach_vm_address_t gEventMachineVtbl = 0;
 static mach_vm_address_t gAccelPavpCommand = 0;  // IntelAccelerator::PAVPCommandCallback
 static mach_vm_address_t gOrgWaitDrmRestore = 0;  // IntelAccelerator::waitForDRMSessionRestore
 static volatile SInt32 gPxpComponent = 0, gPxpResumeRows = 0;  // IMEI: 0 not looked up, 1 absent, 2 present
+static mach_vm_address_t gOrgProcessTokenVdenc = 0;  // IGAccelVideoContextMedia::process_token_VDENC
+static IOSimpleLock *gVdencG12Lock = nullptr;
+static uint32_t gVdencG12Scratch[0x1000];  // one frame's commands (a 1080p frame is ~0x260 dwords)
+static volatile SInt32 gVdencG12Rows = 0;
 static volatile uint32_t gPageonState = kPageonNotRouted, gPageonActive = 0, gPageonAutoOff = 0;
 static volatile uint32_t gPageonTimeoutRun = 0;
 
@@ -3503,6 +3508,7 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 				patcher.clearError();
 		}
 		routePxpResumeComplete(patcher, index, address, size);
+		routeVdencG12(patcher, index, address, size);
 		{
 			RouteRequestPlus renderExecuteRoute[] = {
 				{"__ZN23IntelMTLRenderFunctions7executeEN14IntelMTLRender7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR13IGHeapsAccessR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent",
@@ -8451,6 +8457,96 @@ __attribute__((noinline)) void Gen11::routePxpResumeComplete(KernelPatcher &patc
 		SYSLOG("ngreen", "waitForDRMSessionRestore not routed: after a sleep every video submit waits");
 	} else {
 		SYSLOG("ngreen", "waitForDRMSessionRestore routed");
+	}
+}
+
+// The AVC VDEnc frame of the TGL VA plug-in is Kaby Lake VDEnc (vdenc_g12.hpp); Gen12 hardware would run four of its
+// commands as undefined state. Apple's handler patches the frame's addresses in place, in the kernel mapping of the command
+// buffer the GPU runs; rewrite the patched frame into the Gen12 layout, then move the offset of every later sideband token by
+// the growth: the segment length and the batch end come from the End token's offset (IGAccelVideoContext::endCommandStream). The
+// stream info: +0x00 this token's commands, +0x08 the command buffer, +0x10 its size, +0x18 this token's header {u16 id, u16 words,
+// u32 dword offset}, +0x3C valid; the context's +0x628 ends the sideband. A frame that is not the one expected is dropped
+// (valid cleared, as Apple's handler does on its own failures), never run in Gen9 form.
+void Gen11::wrapProcessTokenVdenc(void *that, void *info) {
+	FunctionCast(wrapProcessTokenVdenc, gOrgProcessTokenVdenc)(that, info);
+	auto *stream = static_cast<uint8_t *>(info);
+	if (stream[0x3C] == 0) return;
+	auto *buffer = getMember<uint8_t *>(info, 0x08);
+	auto *cmds = getMember<uint32_t *>(info, 0x00);
+	auto *header = getMember<uint8_t *>(info, 0x18);
+	auto *sidebandEnd = getMember<uint8_t *>(that, 0x628);
+	uint32_t bufferDwords = (getMember<uint32_t>(info, 0x10) & ~3u) / 4;
+	const char *refused = nullptr;
+	uint32_t offset = 0, n = 0, endOffset = 0, pad = 0;
+	uint8_t *next = nullptr;
+	if (buffer == nullptr || cmds == nullptr || header == nullptr || sidebandEnd == nullptr) {
+		refused = "no command buffer";
+	} else {
+		offset = *reinterpret_cast<uint32_t *>(header + 4);
+		next = header + *reinterpret_cast<uint16_t *>(header + 2) * 4;
+		if (cmds != reinterpret_cast<uint32_t *>(buffer) + offset || next + 8 > sidebandEnd) refused = "token layout";
+	}
+	if (refused == nullptr) {
+		// Only SetFence (0x8000) and End (0x200) may follow, with no commands between this token's and the batch end's dwords
+		// but the plug-in's padding: a frame of odd length ends with one MI_NOOP so that the batch end starts on a QWord (every
+		// P frame: 595 dwords, the NOOP, End at 598).
+		uint32_t nextOffset = *reinterpret_cast<uint32_t *>(next + 4);
+		for (uint8_t *h = next; refused == nullptr;) {
+			uint16_t id = *reinterpret_cast<uint16_t *>(h), words = *reinterpret_cast<uint16_t *>(h + 2);
+			if (id == 0x200 && words == 0) { endOffset = *reinterpret_cast<uint32_t *>(h + 4); break; }
+			if (id != 0x8000 || words < 2 || h + words * 4 + 8 > sidebandEnd) refused = "tokens after VDENC";
+			h += words * 4;
+		}
+		if (refused == nullptr && (nextOffset <= offset || endOffset < nextOffset + 2 || endOffset > nextOffset + 3 ||
+			endOffset >= bufferDwords || (endOffset == nextOffset + 3 && reinterpret_cast<uint32_t *>(buffer)[nextOffset] != 0u)))
+			refused = "segment end";
+		n = nextOffset - offset;
+		if (refused == nullptr) pad = endOffset - nextOffset - 2;
+	}
+	int r = VdencG12::kErrShape;
+	VdencG12::Info vi {};
+	if (refused == nullptr) {
+		if (n > sizeof(gVdencG12Scratch) / 4 || gVdencG12Lock == nullptr) {
+			refused = "frame too long";
+		} else {
+			IOSimpleLockLock(gVdencG12Lock);
+			r = VdencG12::toGen12(cmds, n, bufferDwords - offset - 3, gVdencG12Scratch, vi);
+			if (r >= 0) {
+				int refs = VdencG12::refsOneOnOne(cmds, static_cast<uint32_t>(r));
+				if (refs < 0) r = refs; else vi.l0 = static_cast<uint32_t>(refs);
+			}
+			IOSimpleLockUnlock(gVdencG12Lock);
+			if (r < 0) refused = r == VdencG12::kErrParse ? "unknown command" : r == VdencG12::kErrFormat ? "surface format" :
+				r == VdencG12::kErrRoom ? "no room" : r == VdencG12::kErrRefs ? "reference list" : "not one Gen9 frame";
+		}
+	}
+	if (refused != nullptr) {
+		stream[0x3C] = 0;
+		if (__atomic_fetch_add(&gVdencG12Rows, 1, __ATOMIC_RELAXED) < 16)
+			SYSLOG("ngreen", "VDEnc frame DROPPED (%s, %d): %u dwords at 0x%x, End 0x%x", refused, r, n, offset, endOffset);
+		return;
+	}
+	// The rewritten frame keeps the plug-in's alignment: a NOOP after it when it ends on an odd dword.
+	uint32_t newPad = (offset + static_cast<uint32_t>(r)) & 1u;
+	if (newPad != 0u) cmds[r] = 0u;
+	uint32_t growth = static_cast<uint32_t>(r) + newPad - n - pad;
+	for (uint8_t *h = next;; h += *reinterpret_cast<uint16_t *>(h + 2) * 4) {
+		*reinterpret_cast<uint32_t *>(h + 4) += growth;
+		if (*reinterpret_cast<uint16_t *>(h + 2) == 0) break;
+	}
+	if (__atomic_fetch_add(&gVdencG12Rows, 1, __ATOMIC_RELAXED) < 16)
+		SYSLOG("ngreen", "VDEnc frame -> Gen12: %u -> %d dwords at 0x%x (%u walker, %u SRM, %u inserted, width %u, L0 one on one %u), End -> 0x%x",
+			n, r, offset, vi.walkers, vi.srms, vi.inserted, vi.width, vi.l0, endOffset + growth);
+}
+
+__attribute__((noinline)) void Gen11::routeVdencG12(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (gVdencG12Lock == nullptr) gVdencG12Lock = IOSimpleLockAlloc();
+	RouteRequestPlus vdencRoute[] = {{"__ZN24IGAccelVideoContextMedia19process_token_VDENCER24IOAccelCommandStreamInfo", wrapProcessTokenVdenc, gOrgProcessTokenVdenc}};
+	if (gVdencG12Lock == nullptr || !RouteRequestPlus::routeAll(patcher, index, vdencRoute, address, size)) {
+		patcher.clearError();
+		SYSLOG("ngreen", "process_token_VDENC not routed: VDEnc frames stay Gen9");
+	} else {
+		SYSLOG("ngreen", "process_token_VDENC routed");
 	}
 }
 

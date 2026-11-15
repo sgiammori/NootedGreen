@@ -1565,6 +1565,8 @@ private:
 	// PXP resume (i915: intel_pxp_resume_complete) when the framebuffer has no ME client
 	static void wrapWaitForDRMSessionRestore(void *that);
 	static void routePxpResumeComplete(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	static void wrapProcessTokenVdenc(void *that, void *info);
+	static void routeVdencG12(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	
 	// CSR = DMC firmware patch data pointers (stepping-specific)
 	const uint8_t *_CSR_PATCH_B0plus;  // B0+ stepping
