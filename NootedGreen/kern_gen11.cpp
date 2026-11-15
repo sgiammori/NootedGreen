@@ -1084,6 +1084,9 @@ static thread_call_t     gScanoutLateCall   = nullptr;
 static volatile uint32_t gScanoutLateFires  = 0;
 static volatile uint32_t gImrFixDone    = 0;
 
+// The IOSurface getters, resolved in the IOSurface kext itself (kern_green.cpp); 0 until it has loaded.
+mach_vm_address_t gIOSurfaceGetPlaneCount = 0, gIOSurfaceGetPixelFormat = 0, gIOSurfaceGetYCbCrMatrix = 0;
+
 static constexpr uint32_t kPlaneCountPatchAt = 2;
 static constexpr uint32_t kPlaneCountFallbackDisp = 0x98;
 static const uint8_t kPlaneCountPre[] = {0x8b, 0x83, 0xb0, 0x00, 0x00, 0x00,
@@ -3748,13 +3751,16 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 		patchResolveEventLists(address, size);
 		patchAuxFlush(address, size);
 		{
-			const mach_vm_address_t planeCount = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface13getPlaneCountEv");
+			mach_vm_address_t planeCount = gIOSurfaceGetPlaneCount;
+			if (planeCount == 0) planeCount = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface13getPlaneCountEv");
 			if (planeCount == 0) patcher.clearError();
 			patchPlaneCount(address, size, planeCount);
-			const mach_vm_address_t pixelFormat = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface14getPixelFormatEv");
+			mach_vm_address_t pixelFormat = gIOSurfaceGetPixelFormat;
+			if (pixelFormat == 0) pixelFormat = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface14getPixelFormatEv");
 			if (pixelFormat == 0) patcher.clearError();
 			patchPixelFormat(address, size, pixelFormat);
-			const mach_vm_address_t ycbcrMatrix = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface14getYCbCrMatrixEv");
+			mach_vm_address_t ycbcrMatrix = gIOSurfaceGetYCbCrMatrix;
+			if (ycbcrMatrix == 0) ycbcrMatrix = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface14getYCbCrMatrixEv");
 			if (ycbcrMatrix == 0) patcher.clearError();
 			patchYCbCrMatrix(address, size, ycbcrMatrix);
 		}

@@ -42,6 +42,13 @@ static const char *pathAMFI = "/System/Library/Extensions/AppleMobileFileIntegri
 static KernelPatcher::KextInfo kextAMFI { "com.apple.driver.AppleMobileFileIntegrity", &pathAMFI, 1, {true}, {},
 	KernelPatcher::KextInfo::Unloaded };
 
+// The IOSurface kext, only to resolve the three getters the TGL kexts inlined with Big Sur's field offsets: the patches copy their
+// displacements from the running IOSurface (KernelPatcher::KernelID cannot see this kext's symbols). Nothing is patched in it.
+static const char *pathIOSurface = "/System/Library/Extensions/IOSurface.kext/Contents/MacOS/IOSurface";
+static KernelPatcher::KextInfo kextIOSurface { "com.apple.iokit.IOSurface", &pathIOSurface, 1, {true}, {},
+	KernelPatcher::KextInfo::Unloaded };
+extern mach_vm_address_t gIOSurfaceGetPlaneCount, gIOSurfaceGetPixelFormat, gIOSurfaceGetYCbCrMatrix;
+
 NGreen *NGreen::callback = nullptr;
 
 static Genx genx;
@@ -220,6 +227,7 @@ void NGreen::init() {
 	lilu.onKextLoadForce(&kextAppleGraphicsDeviceControl);
 	lilu.onKextLoadForce(&kextSandbox);
 	lilu.onKextLoadForce(&kextAMFI);
+	lilu.onKextLoadForce(&kextIOSurface);
 	
 	genx.init();
 	gen11.init();
@@ -673,6 +681,13 @@ bool NGreen::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			orgSbEvaluateInternal};
 		if (!patcher.routeMultiple(index, &request, 1, address, size))
 			patcher.clearError();
+} else if (kextIOSurface.loadIndex == index) {
+		SolveRequestPlus surfaceGetters[] = {
+			{"__ZNK9IOSurface13getPlaneCountEv", gIOSurfaceGetPlaneCount},
+			{"__ZNK9IOSurface14getPixelFormatEv", gIOSurfaceGetPixelFormat},
+			{"__ZNK9IOSurface14getYCbCrMatrixEv", gIOSurfaceGetYCbCrMatrix},
+		};
+		if (!SolveRequestPlus::solveAll(patcher, index, surfaceGetters, address, size)) patcher.clearError();
 } else if (kextAMFI.loadIndex == index) {
 		KernelPatcher::RouteRequest request {
 			"__Z30_file_check_library_validationP4procP8fileglobxxm",
