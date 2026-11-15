@@ -12789,15 +12789,22 @@ uint64_t wrapSubmitFlipBuffer(void *pipe, void *ev, uint32_t flags, void *res, v
 	}
 	return r;
 }
+// macOS 15 made the legacy flip model inert: IOAcceleratorFamily2's own IOAccelLegacySurface::isBackBufferReady answers ready, and
+// ICL overrides none of it. TGL's Big Sur override (not ready while the plane scans out this surface's back buffer) can say "not
+// ready" for good once one of WindowServer's own transactions lands on that buffer. Answer ready, as they do; the run is still
+// counted, and nothing is re-flipped over WindowServer's last transaction.
 uint64_t wrapBackBufferReady(void *surf, uint32_t fb) {
 	const uint64_t r = FunctionCast(wrapBackBufferReady, gOrgBackBufferReady)(surf, fb);
 	if ((r & 0xffu) == 0) {
 		const uint32_t n = __sync_add_and_fetch(&gNotReadyRun, 1u);
 		if (n == 1) gNotReadyRunStartMs = uptimeMs();
-		if (surf != nullptr) reflipIfStuck(surf, fb, n);
-	} else {
-		gNotReadyRun = 0;
+		if (NGreen::callback == nullptr || !NGreen::callback->isRaptorLakeHX()) {
+			if (surf != nullptr) reflipIfStuck(surf, fb, n);
+			return r;
+		}
+		return (r & ~0xffull) | 1u;
 	}
+	gNotReadyRun = 0;
 	return r;
 }
 
