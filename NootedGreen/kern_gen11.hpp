@@ -1461,6 +1461,7 @@ private:
 	static void wrapActiveToIdle(void *that, const uint32_t *e);
 	static void wrapResetOnWake(void *that);
 	mach_vm_address_t oIdleToActive {}, oPreempted {}, oElementSwitch {}, oActiveToIdle {}, oResetOnWake {};
+	static uint32_t wrapEvalWaitQueue(void *that, const bool *throttled, bool preempt, bool force);
 
 	static uint64_t wrapEnablePeriodic(void *sched, void *src);
 	mach_vm_address_t oEnablePeriodic {};
@@ -2194,6 +2195,9 @@ public:
 	static bool thwSetupDSBMemory();           // DSB = Display State Buffer
 	static uint32_t tprobePortMode(void * that);
 	
+private:
+	// The last data member: one added further up moves the offset of every member after it.
+	mach_vm_address_t oEvalWaitQueue {};
 };
 
 #endif /* kern_gen8_hpp */

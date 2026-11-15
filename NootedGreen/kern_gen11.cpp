@@ -87,6 +87,10 @@ static constexpr size_t   kCsOffHwsp      = 0x68;
 static constexpr size_t   kCsOffDesc      = 0x28;
 static constexpr size_t   kCsOffSwRead    = 0x1c04;
 static constexpr size_t   kCsOffGate      = 0x1c3c;
+static constexpr size_t   kCsOffWaitNext  = 0x384;
+static constexpr size_t   kCsOffWaitMask  = 0x3c0;
+static constexpr size_t   kCsOffStampWait = 0x400;
+static constexpr size_t   kCsOffWaitSlots = 0x1400;
 
 static inline bool isKernelPointer(uint64_t p) {
 	return p >= 0xffffff8000000000ull && p < 0xffffffff00000000ull;
@@ -686,6 +690,7 @@ static inline void ctxFreeUnlock() { if (gCtxFreeLock != nullptr) IOSimpleLockUn
 // at a high rate wraps the counter in seconds. Keep live ids apart: before Apple draws, step the counter past held ids. Creators
 // run in parallel and nothing here may wait on them, so a run of free ids is left rather than one.
 static constexpr uint32_t kCtxIdCount = 0x800, kCtxIdRun = 8;
+static void waitKeepSummary();
 static volatile SInt32 *gCtxIdNext = nullptr;
 static volatile uint32_t gCtxIdMode = 0, gCtxIdMade = 0, gCtxIdSkips = 0, gCtxIdFull = 0, gCtxIdLive = 0, gCtxIdTwins = 0;
 static void *volatile gCtxIdOwner[kCtxIdCount];
@@ -730,9 +735,11 @@ static void ctxIdHold(void *ctx) {
 		const uint32_t twins = __sync_add_and_fetch(&gCtxIdTwins, 1u);
 		if (twins <= 8u) SYSLOG("ngreen", "ctxid: id 0x%x drawn while a live context holds it (%u so far)", id, twins);
 	}
-	if ((made & 0x3ffu) == 0)
+	if ((made & 0x3ffu) == 0) {
 		SYSLOG("ngreen", "ctxid: %u contexts made, %u held ids stepped over, %u live, %u twins, %u draws with no free run", made,
 		       gCtxIdSkips, gCtxIdLive, gCtxIdTwins, gCtxIdFull);
+		waitKeepSummary();
+	}
 }
 static void ctxIdRelease(void *ctx) {
 	if (gCtxIdMode == 0 || ctx == nullptr) return;
@@ -1294,6 +1301,7 @@ static void barrierHangSeen() {
 
 static volatile uint32_t gCsbT1Uses = 0;
 static constexpr uint32_t kCsbT1Cap = 32;
+static uint32_t gWaitKeepMode = 0;
 
 static inline uint64_t csbElement(const uint8_t *cs, uint32_t slot, uint32_t el) {
 	return *reinterpret_cast<const uint64_t *>(cs + kCsOffSlot0 + 16u * slot + 8u * el);
@@ -3383,6 +3391,10 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 				 wrapActiveToIdle, this->oActiveToIdle},
 			};
 			if (!RouteRequestPlus::routeAll(patcher, index, a2iRoute, address, size)) patcher.clearError();
+			RouteRequestPlus waitRoute[] = {
+				{"__ZN26IGHardwareCommandStreamer513evalWaitQueueEPKbbb", wrapEvalWaitQueue, this->oEvalWaitQueue},
+			};
+			if (!RouteRequestPlus::routeAll(patcher, index, waitRoute, address, size)) patcher.clearError();
 			RouteRequestPlus wakeRoute[] = {
 				{"__ZN26IGHardwareCommandStreamer511resetOnWakeEv", wrapResetOnWake, this->oResetOnWake},
 			};
@@ -3584,6 +3596,15 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 				{"__ZN19IGAccelEventMachine12eventTimeoutEi", wrapEventTimeout, this->oEventTimeout},
 			};
 			if (!RouteRequestPlus::routeAll(patcher, index, eventTimeoutRoute, address, size)) patcher.clearError();
+			// ngreenwaitkeep: see wrapEvalWaitQueue. 2 (default) reports and puts back, 1 reports only, 0 neither.
+			uint32_t waitKeepMode = 2;
+			PE_parse_boot_argn("ngreenwaitkeep", &waitKeepMode, sizeof(waitKeepMode));
+			if (waitKeepMode != 0 && waitKeepMode <= 2) {
+				gWaitKeepMode = waitKeepMode;
+				SYSLOG("ngreen", "waitkeep: mode %u (1 = an item evalWaitQueue takes and puts in no element is reported, 2 = and its "
+				       "wait slot is put back; the IdleToActive stamp index likewise), evalWaitQueue %s", waitKeepMode,
+				       this->oEvalWaitQueue != 0 ? "routed" : "NOT routed");
+			}
 		}
 		routePxpResumeComplete(patcher, index, address, size);
 		routeVdencG12(patcher, index, address, size);
@@ -8727,26 +8748,72 @@ void Gen11::wrapContextFree(void *that)
 	FunctionCast(wrapContextFree, callback->oContextFree)(that);
 }
 
-// IOAcceleratorFamily2 asks this for the channel to restart when a stamp is 5 s behind. NULL for a render or media index = no
-// context of that index is on its engine: a submission the driver no longer holds. Say where the engine's lists stand.
+// The stamp page: one 0x40-byte block per stamp index, the returned value first (IGAccelTask::getStampAtIndex).
+static uint32_t stampReturned(const uint8_t *cs, uint32_t index) {
+	if (gSharedBufferVA == 0) return 0;
+	const uint8_t *accel = *reinterpret_cast<const uint8_t *const *>(cs + 0x10);
+	const uint8_t *owner = accel != nullptr ? *reinterpret_cast<const uint8_t *const *>(accel + 0x150) : nullptr;
+	void *buffer = owner != nullptr ? *reinterpret_cast<void *const *>(owner + 0x288) : nullptr;
+	using VA = uint8_t *(*)(void *);
+	const uint8_t *stamps = buffer != nullptr ? reinterpret_cast<VA>(gSharedBufferVA)(buffer) : nullptr;
+	return stamps != nullptr ? *reinterpret_cast<const volatile uint32_t *>(stamps + 0x40u * index) : 0;
+}
+
+// IOAcceleratorFamily2 asks this for the channel to restart when a stamp is 5 s behind. Apple answers NULL for a render or media
+// index in three cases: the engine's retire counter moved while it polled (3), another context is on the engine for less than
+// 5 s (5), or no context is on it after 25 000 polls (4). Say which, where the engine's lists stand and what the index's work
+// ring, priority level and stamp hold.
 void *Gen11::wrapEventTimeout(void *that, int index)
 {
+	uint8_t *accel = that != nullptr ? getMember<uint8_t *>(that, 0x10) : nullptr;
+	uint8_t *sched = accel != nullptr ? getMember<uint8_t *>(accel, 0x1250) : nullptr;
+	const uint32_t engine = index < 24 ? 0u : index < 32 ? 1u : index < 36 ? 2u : index < 44 ? 3u : index < 52 ? 4u : index < 60 ? 5u : 6u;
+	uint8_t *cs = nullptr;
+	if (sched != nullptr && index >= 0 && index <= 63 && engine <= 5u && (getMember<uint64_t>(accel, 0x1300) >> engine & 1u) != 0 &&
+	    !(index >= getMember<int>(accel, 0x11a0) && index <= getMember<int>(accel, 0x11a4)))
+		cs = getMember<uint8_t *>(sched, 0xca0 + 8u * engine);
+	const uint64_t before = cs != nullptr ? getMember<uint64_t>(cs, 0x1c40) : 0;
 	void *channel = FunctionCast(wrapEventTimeout, callback->oEventTimeout)(that, index);
 	static volatile uint32_t rows = 0;
-	if (channel != nullptr || that == nullptr || index < 0 || index > 63) return channel;
-	auto *accel = getMember<uint8_t *>(that, 0x10);
-	if (accel == nullptr || (index >= getMember<int>(accel, 0x11a0) && index <= getMember<int>(accel, 0x11a4))) return channel;
-	auto *sched = getMember<uint8_t *>(accel, 0x1250);
-	const uint32_t engine = index < 24 ? 0u : index < 32 ? 1u : index < 36 ? 2u : index < 44 ? 3u : index < 52 ? 4u : index < 60 ? 5u : 6u;
-	if (sched == nullptr || engine > 5u || (getMember<uint64_t>(accel, 0x1300) >> engine & 1u) == 0) return channel;
-	auto *cs = getMember<uint8_t *>(sched, 0xca0 + 8u * engine);
-	if (cs == nullptr || __sync_add_and_fetch(&rows, 1u) > 6u) return channel;
-	SYSLOG("ngreen", "lost stamp: index %d engine %u, no channel; current list %u, held [%d %d | %d %d], may submit %u, paused %u, "
-	       "dispatching %u, csb read %u, progress %llu, waiting 0x%llx, busy 0x%x, idle bit %u, ctxid twins %u", index, engine,
-	       getMember<uint32_t>(cs, kCsOffCur) & 1u, csbElement(cs, 0, 0) != 0, csbElement(cs, 0, 1) != 0, csbElement(cs, 1, 0) != 0,
-	       csbElement(cs, 1, 1) != 0, getMember<uint8_t>(cs, kCsOffGate), getMember<uint8_t>(cs, 0x1c00), getMember<uint32_t>(cs, 0x1c38),
-	       getMember<uint32_t>(cs, kCsOffSwRead), getMember<uint64_t>(cs, 0x1c40), getMember<uint64_t>(cs, 0x3c0),
-	       getMember<uint32_t>(sched, 0xcd0), getMember<uint32_t>(accel, 0x1458) & 1u, gCtxIdTwins);
+	if (channel != nullptr || cs == nullptr) return channel;
+	if (__sync_add_and_fetch(&rows, 1u) > 6u) return channel;
+	const uint64_t progress = getMember<uint64_t>(cs, 0x1c40);
+	const bool held = (csbElement(cs, 0, 0) | csbElement(cs, 0, 1) | csbElement(cs, 1, 0) | csbElement(cs, 1, 1)) != 0;
+	SYSLOG("ngreen", "lost stamp: index %d engine %u, no channel, reason %u; current list %u, held [%d %d | %d %d], may submit %u, "
+	       "paused %u, dispatching %u, csb read %u, progress %llu -> %llu, waiting 0x%llx, busy 0x%x, idle bit %u, ctxid twins %u",
+	       index, engine, progress != before ? 3u : held ? 5u : 4u, getMember<uint32_t>(cs, kCsOffCur) & 1u, csbElement(cs, 0, 0) != 0,
+	       csbElement(cs, 0, 1) != 0, csbElement(cs, 1, 0) != 0, csbElement(cs, 1, 1) != 0, getMember<uint8_t>(cs, kCsOffGate),
+	       getMember<uint8_t>(cs, 0x1c00), getMember<uint32_t>(cs, 0x1c38), getMember<uint32_t>(cs, kCsOffSwRead), before, progress,
+	       getMember<uint64_t>(cs, 0x3c0), getMember<uint32_t>(sched, 0xcd0), getMember<uint32_t>(accel, 0x1458) & 1u, gCtxIdTwins);
+	const uint8_t *ring = getMember<uint8_t *>(sched, 0xaa0 + 8u * static_cast<uint32_t>(index));
+	const uint32_t level = index < 4 ? 0u : index < 8 ? 1u : index < 20 ? 2u : 3u;
+	const uint8_t *pri = sched + 0x480u + 0x180u * level;
+	const uint8_t *parked = cs + 0x1400u + 0x20u * static_cast<uint32_t>(index);
+	if (ring != nullptr)
+		SYSLOG("ngreen", "lost stamp ring: index %d scan %llu producer %llu retire %llu, parked [%d %d], stamp returned 0x%x; level %u "
+		       "(render indices only): mask bit %u, binds %d, credits %d of %d, throttle %u us armed %u, thermal %u %%",
+		       index, *reinterpret_cast<const uint64_t *>(ring + 0x4040), *reinterpret_cast<const uint64_t *>(ring + 0x4048),
+		       *reinterpret_cast<const uint64_t *>(ring + 0x4000), *reinterpret_cast<const uint64_t *>(parked) != 0,
+		       *reinterpret_cast<const uint64_t *>(parked + 0x10) != 0, stampReturned(cs, static_cast<uint32_t>(index)), level,
+		       static_cast<uint32_t>(*reinterpret_cast<const uint64_t *>(pri) >> index & 1u),
+		       *reinterpret_cast<const int *>(pri + 0x40u + 4u * static_cast<uint32_t>(index)), *reinterpret_cast<const int *>(pri + 0x148),
+		       *reinterpret_cast<const int *>(pri + 0x14c), *reinterpret_cast<const uint32_t *>(pri + 0x160), pri[0x164],
+		       *reinterpret_cast<const uint32_t *>(sched + 0xa90u + 4u * level));
+	const uint64_t retire = ring != nullptr ? *reinterpret_cast<const uint64_t *>(ring + 0x4000) : 0;
+	if (ring != nullptr && retire != *reinterpret_cast<const uint64_t *>(ring + 0x4048)) {
+		const uint8_t *item = ring + 0x20u * (retire & 0x1ffu);
+		const uint64_t ctx = *reinterpret_cast<const uint64_t *>(item);
+		const bool ok = isKernelPointer(ctx);
+		const uint16_t *counts = ok ? reinterpret_cast<const uint16_t *>(ctx + 0x60) : nullptr;
+		SYSLOG("ngreen", "lost stamp item: index %d ring entry %llu: stamp 0x%x, tail 0x%x, +0xc 0x%x, next 0x%llx, flags 0x%x; its "
+		       "context: level %u, +0x60 %u, in a list %u, parked %u (parked 1 with the item in no slot and no wait slot = dropped "
+		       "by evalWaitQueue)", index, retire, *reinterpret_cast<const uint32_t *>(item + 0x18),
+		       *reinterpret_cast<const uint32_t *>(item + 0x8), *reinterpret_cast<const uint32_t *>(item + 0xc),
+		       *reinterpret_cast<const uint64_t *>(item + 0x10), *reinterpret_cast<const uint32_t *>(item + 0x1c),
+		       ok ? reinterpret_cast<const uint8_t *>(ctx)[0x78] : 0xffu, ok ? counts[0] : 0xffffu, ok ? counts[1] : 0xffffu,
+		       ok ? counts[2] : 0xffffu);
+	}
+	waitKeepSummary();
 	return channel;
 }
 
@@ -12300,6 +12367,107 @@ void Gen11::wrapHWCS5RegisterForInterrupts(void *that) {
 	reinterpret_cast<EnableFn>(callback->oIGSchedEnablePeriodic)(sched, src);
 }
 
+// waitkeep: begin
+// IGHardwareCommandStreamer5::evalWaitQueue walks the parked items and, in preempt mode, forgets the first element it holds when
+// a parked item of a higher level comes next (0x3b829-0x3b841), then stores that item over it (0x3b8f1). That is meant for the
+// copy of the current list's second element that prepareForQueuesEval put there. When the forgotten element is one this same
+// pass took out of the wait queue, it is in no list, parked no more and never retired: its client waits for ever.
+// ngreenwaitkeep: 1 reports such an item, 2 (default) also puts its wait slot back as it was, so that Apple's next pass (the
+// forced one of the same dequeue, or the next dequeue) takes it like any parked item; 0 neither.
+// csbProcessIdleToActive clears the stamp-waiter bit of its first element's index with the wait slot's stamp index unchecked
+// (0x3c103, 0x3c18e): a slot parked without a stamp wait holds 0xFFFF there and the write lands 4 MB past the streamer.
+// waitKeepBoundStamp hands the routine an index inside the table; the routine resets the word itself.
+static constexpr uint32_t kWaitKeepMax = 8, kWaitKeepRows = 8;
+static volatile uint32_t gWaitKeepPasses = 0, gWaitKeepDrops = 0, gWaitKeepPut = 0, gWaitKeepOther = 0, gWaitKeepBound = 0;
+static volatile uint32_t gCsbPreempted = 0, gCsbPreemptedComplete = 0, gCsbPreemptedLite = 0;
+struct WaitKeepSaved {
+	uint64_t slot[4];
+	uint32_t index, itemC, itemFlags;
+};
+static inline uint32_t waitKeepLevel(uint64_t item) {
+	const uint8_t *ctx = item != 0 ? *reinterpret_cast<const uint8_t *const *>(item) : nullptr;
+	return ctx != nullptr ? ctx[0x78] : 0xffu;
+}
+static inline uint32_t waitKeepIndex(uint64_t item) {
+	const uint8_t *ctx = item != 0 ? *reinterpret_cast<const uint8_t *const *>(item) : nullptr;
+	const uint8_t *ring = ctx != nullptr ? *reinterpret_cast<const uint8_t *const *>(ctx + 0xb8) : nullptr;
+	return ring != nullptr ? *reinterpret_cast<const uint32_t *>(ring + 0x20) : 0xffffffffu;
+}
+static void waitKeepBoundStamp(uint8_t *cs) {
+	if (gWaitKeepMode == 0) return;
+	const uint32_t cur = *reinterpret_cast<const uint32_t *>(cs + kCsOffCur) & 1u;
+	const uint32_t index = waitKeepIndex(csbElement(cs, 1u - cur, 0));
+	if (index > 63u || (*reinterpret_cast<const uint64_t *>(cs + kCsOffWaitMask) >> index & 1u) == 0) return;
+	uint32_t *slot = reinterpret_cast<uint32_t *>(cs + kCsOffWaitSlots + 0x20u * index);
+	if ((slot[2] & 0xffffu) < 64u) return;
+	if (__sync_add_and_fetch(&gWaitKeepBound, 1u) <= kWaitKeepRows)
+		SYSLOG("ngreen", "waitkeep: IdleToActive for index %u, parked with stamp index 0x%x (slot 0x%08x 0x%08x | 0x%08x 0x%08x): %s",
+		       index, slot[2] & 0xffffu, slot[2], slot[3], slot[6], slot[7], gWaitKeepMode == 2u ? "bounded" : "left");
+	if (gWaitKeepMode != 2u) return;
+	const uint32_t second = slot[6];
+	slot[2] = (slot[2] & 0xffff0000u) | ((second & 0x10000u) != 0 && (second & 0xffffu) < 64u ? second & 0xffffu : 0u);
+}
+static void waitKeepSummary() {
+	if (gWaitKeepMode == 0) return;
+	SYSLOG("ngreen", "waitkeep: %u passes in preempt mode over two or more parked items, %u items dropped (%u put back), %u other "
+	       "shapes, %u IdleToActive stamp index out of the table; preempted events %u (%u complete, %u lite restore)",
+	       gWaitKeepPasses, gWaitKeepDrops, gWaitKeepPut, gWaitKeepOther, gWaitKeepBound, gCsbPreempted, gCsbPreemptedComplete,
+	       gCsbPreemptedLite);
+}
+uint32_t Gen11::wrapEvalWaitQueue(void *that, const bool *throttled, bool preempt, bool force) {
+	auto *cs = static_cast<uint8_t *>(that);
+	const uint64_t before = *reinterpret_cast<const uint64_t *>(cs + kCsOffWaitMask);
+	// The loss needs preempt mode and two parked items.
+	if (gWaitKeepMode == 0 || !preempt || (before & (before - 1u)) == 0)
+		return FunctionCast(wrapEvalWaitQueue, callback->oEvalWaitQueue)(that, throttled, preempt, force);
+	WaitKeepSaved saved[kWaitKeepMax];
+	uint32_t n = 0;
+	for (uint32_t index = 0; index < 64u && n < kWaitKeepMax; index++) {
+		const uint64_t *slot = reinterpret_cast<const uint64_t *>(cs + kCsOffWaitSlots + 0x20u * index);
+		if ((before >> index & 1u) == 0 || slot[0] == 0) continue;
+		WaitKeepSaved &s = saved[n++];
+		for (uint32_t k = 0; k < 4; k++) s.slot[k] = slot[k];
+		s.index = index;
+		s.itemC = *reinterpret_cast<const uint32_t *>(slot[0] + 0xc);
+		s.itemFlags = *reinterpret_cast<const uint32_t *>(slot[0] + 0x1c);
+	}
+	const uint32_t start = *reinterpret_cast<const uint32_t *>(cs + kCsOffWaitNext);
+	__sync_fetch_and_add(&gWaitKeepPasses, 1u);
+	const uint32_t flags = FunctionCast(wrapEvalWaitQueue, callback->oEvalWaitQueue)(that, throttled, preempt, force);
+	const uint32_t cur = *reinterpret_cast<const uint32_t *>(cs + kCsOffCur) & 1u;
+	const uint64_t p0 = csbElement(cs, 1u - cur, 0), p1 = csbElement(cs, 1u - cur, 1);
+	for (uint32_t i = 0; i < n; i++) {
+		const WaitKeepSaved &s = saved[i];
+		uint64_t *slot = reinterpret_cast<uint64_t *>(cs + kCsOffWaitSlots + 0x20u * s.index);
+		const bool held = (s.slot[0] == p0 && (flags & 0x20u) != 0 && (s.slot[2] == 0 || s.slot[2] == p1)) ||
+		                  (s.slot[0] == p1 && (flags & 0x40u) != 0 && s.slot[2] == 0);
+		if (slot[0] != 0 || held) continue;
+		// The shape that was read: one entry in the slot, taken, and in neither element now. Anything else is counted and left.
+		const bool lost = s.slot[2] == 0 && s.slot[0] != p0 && s.slot[0] != p1;
+		const bool put = lost && gWaitKeepMode == 2u;
+		const uint32_t word = static_cast<uint32_t>(s.slot[1]);
+		if (put) {
+			for (uint32_t k = 0; k < 4; k++) slot[k] = s.slot[k];
+			*reinterpret_cast<uint32_t *>(s.slot[0] + 0xc) = s.itemC;
+			*reinterpret_cast<uint32_t *>(s.slot[0] + 0x1c) = s.itemFlags;
+			*reinterpret_cast<uint64_t *>(cs + kCsOffWaitMask) |= 1ull << s.index;
+			if ((word & 0x10000u) != 0 && (word & 0xffffu) < 64u)
+				*reinterpret_cast<uint64_t *>(cs + kCsOffStampWait + 0x40u * (word & 0xffffu)) |= 1ull << s.index;
+			__sync_fetch_and_add(&gWaitKeepPut, 1u);
+		}
+		if (__sync_add_and_fetch(lost ? &gWaitKeepDrops : &gWaitKeepOther, 1u) <= kWaitKeepRows)
+			SYSLOG("ngreen", "waitkeep: index %u level %u (stamp 0x%x, slot 0x%08x, second entry %u) left the wait queue for no "
+			       "element: %s; list [%d L%u | %d L%u] flags 0x%x, running %d L%u, walk from %u, parked 0x%llx -> 0x%llx",
+			       s.index, waitKeepLevel(s.slot[0]), *reinterpret_cast<const uint32_t *>(s.slot[0] + 0x18), word, s.slot[2] != 0,
+			       put ? "slot put back" : lost ? "reported" : "another shape, left", static_cast<int>(waitKeepIndex(p0)),
+			       waitKeepLevel(p0), static_cast<int>(waitKeepIndex(p1)), waitKeepLevel(p1), flags,
+			       static_cast<int>(waitKeepIndex(csbElement(cs, cur, 0))), waitKeepLevel(csbElement(cs, cur, 0)), start, before,
+			       *reinterpret_cast<const uint64_t *>(cs + kCsOffWaitMask));
+	}
+	return flags;
+}
+// waitkeep: end
+
 void Gen11::wrapIdleToActive(void *that, const uint32_t *e) {
 	auto *cs = static_cast<uint8_t *>(that);
 	const uint32_t cur = *reinterpret_cast<const uint32_t *>(cs + kCsOffCur) & 1u;
@@ -12308,12 +12476,16 @@ void Gen11::wrapIdleToActive(void *that, const uint32_t *e) {
 		if (*gate == 0) *gate = 1;
 		return;
 	}
+	waitKeepBoundStamp(cs);
 	FunctionCast(wrapIdleToActive, callback->oIdleToActive)(that, e);
 }
 
 void Gen11::wrapPreempted(void *that, const uint32_t *e) {
 	auto *cs = static_cast<uint8_t *>(that);
 	if (e != nullptr) {
+		__sync_fetch_and_add(&gCsbPreempted, 1u);
+		if ((e[0] & 0x10u) != 0) __sync_fetch_and_add(&gCsbPreemptedComplete, 1u);
+		if ((e[0] & 0x8000u) != 0) __sync_fetch_and_add(&gCsbPreemptedLite, 1u);
 		const uint32_t cur = *reinterpret_cast<const uint32_t *>(cs + kCsOffCur) & 1u;
 		const uint64_t cur0 = csbElement(cs, cur, 0), pend0 = csbElement(cs, 1u - cur, 0);
 		if (cur0 == 0 || pend0 == 0) {
@@ -12325,8 +12497,10 @@ void Gen11::wrapPreempted(void *that, const uint32_t *e) {
 			}
 			if (cur0 == 0 && csbT1Room()) {
 				__sync_fetch_and_add(&gCsbT1Uses, 1u);
-				if (ok && pend0 != 0 && callback->oIdleToActive != 0 && csbContextId(pend0) == FIELD_GET(GEN12_CSB_SW_CTX_ID_MASK, lo))
+				if (ok && pend0 != 0 && callback->oIdleToActive != 0 && csbContextId(pend0) == FIELD_GET(GEN12_CSB_SW_CTX_ID_MASK, lo)) {
+					waitKeepBoundStamp(cs);
 					FunctionCast(wrapIdleToActive, callback->oIdleToActive)(that, e);
+				}
 				return;
 			}
 		}
@@ -12344,6 +12518,7 @@ void Gen11::wrapElementSwitch(void *that, const uint32_t *e) {
 				const uint64_t pend0 = csbElement(cs, 1u - cur, 0), pend1 = csbElement(cs, 1u - cur, 1);
 				__sync_fetch_and_add(&gCsbT1Uses, 1u);
 				if (pend0 != 0 && pend1 != 0 && callback->oIdleToActive != 0 && csbContextId(pend0) == ((e[1] >> 5) & 0x7ffu)) {
+					waitKeepBoundStamp(cs);
 					FunctionCast(wrapIdleToActive, callback->oIdleToActive)(that, e);
 					FunctionCast(wrapElementSwitch, callback->oElementSwitch)(that, e);
 				}
@@ -12364,6 +12539,7 @@ void Gen11::wrapActiveToIdle(void *that, const uint32_t *e) {
 			const uint64_t pend0 = csbElement(cs, 1u - cur, 0);
 			__sync_fetch_and_add(&gCsbT1Uses, 1u);
 			if (pend0 != 0 && callback->oIdleToActive != 0 && csbContextId(pend0) == ((e[1] >> 5) & 0x7ffu)) {
+				waitKeepBoundStamp(cs);
 				FunctionCast(wrapIdleToActive, callback->oIdleToActive)(that, e);
 				FunctionCast(wrapActiveToIdle, callback->oActiveToIdle)(that, e);
 			}
