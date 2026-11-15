@@ -557,6 +557,44 @@ static void patchTileFlush(mach_vm_address_t address, size_t size) {
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
 }
 
+// IGAccelResource::submitCCSResolve zeroes its 0xa0-byte parameter block after it has built the two event lists in the
+// block's last 0x30 bytes. A zeroed list never grows, so a colour resolve waits on no event and stamps none, and
+// -[MTLIGAccelTexture resolveCCS:slice:waitForCompletion:] returns before the resolve has run (getBytes then reads
+// the surface as it was). Zero only the 0x70 bytes before the lists; the Kaby Lake driver zeroes first and builds after.
+static const uint8_t kResolveEventsPre[] = {0x48, 0x8d, 0xbd, 0x98, 0xfe, 0xff, 0xff,	// leaq -0x168(%rbp), %rdi
+                                            0xbe, 0xa0, 0x00, 0x00, 0x00,		// movl $0xa0, %esi
+                                            0xe8};					// callq _bzero
+static constexpr uint32_t kResolveEventsPatchAt = 8;
+static constexpr uint8_t kResolveEventsPost = 0x70;
+
+static void patchResolveEventLists(mach_vm_address_t address, size_t size) {
+	uint32_t enabled = 1;
+	PE_parse_boot_argn("ngreenccsev", &enabled, sizeof(enabled));
+	uint8_t post[sizeof(kResolveEventsPre)];
+	memcpy(post, kResolveEventsPre, sizeof(post));
+	post[kResolveEventsPatchAt] = kResolveEventsPost;
+	const uint8_t *img = reinterpret_cast<const uint8_t *>(address);
+	uint32_t n = 0, nPost = 0;
+	size_t at = 0;
+	for (size_t i = 0; i + sizeof(kResolveEventsPre) <= size; i++) {
+		if (img[i] != 0x48) continue;
+		if (memcmp(img + i, kResolveEventsPre, sizeof(kResolveEventsPre)) == 0) { if (n++ == 0) at = i; }
+		else if (memcmp(img + i, post, sizeof(post)) == 0) { if (nPost++ == 0) at = i; }
+	}
+	if (enabled == 0 || n != 1 || nPost != 0) {
+		SYSLOG("ngreen", "resolve events: NOT patched (ngreenccsev %u, Apple's bytes found %u times, patched bytes %u times)",
+		       enabled, n, nPost);
+		return;
+	}
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+		SYSLOG("ngreen", "resolve events: NOT patched (kernel text not writable)");
+		return;
+	}
+	const_cast<uint8_t *>(img)[at + kResolveEventsPatchAt] = kResolveEventsPost;
+	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+	SYSLOG("ngreen", "resolve events: patched at +0x%lx, the colour resolve keeps its wait and update lists", at + kResolveEventsPatchAt);
+}
+
 static constexpr uint32_t kAuxFlushAccelBits = 0x1380;
 static constexpr uint32_t kAuxFlushSites = 3;
 static const uint8_t kAuxFlushPre[14] = {0x48, 0xf7, 0xd6,
@@ -3627,6 +3665,7 @@ bool Gen11::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 		patchDsbSize(address, size);
 		patchResolveEop(address, size);
 		patchTileFlush(address, size);
+		patchResolveEventLists(address, size);
 		patchAuxFlush(address, size);
 		{
 			const mach_vm_address_t planeCount = patcher.solveSymbol(KernelPatcher::KernelID, "__ZNK9IOSurface13getPlaneCountEv");
