@@ -1,0 +1,37 @@
+
+name: Build NootedGreen
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Compile kext
+        run: |
+          xcodebuild \
+            -project NootedGreen.xcodeproj \
+            -scheme NootedGreen \
+            -configuration Release \
+            -sdk macosx \
+            -derivedDataPath "$RUNNER_TEMP/Build" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/Build/Build/Products/Release/NootedGreen.kext" \
+            dist/NootedGreen.kext.zip
+
+      - name: Upload kext
+        uses: actions/upload-artifact@v4
+        with:
+          name: NootedGreen-Sonoma
+          path: dist/NootedGreen.kext.zip
